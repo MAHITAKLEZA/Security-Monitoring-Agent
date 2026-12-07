@@ -237,9 +237,10 @@ def _chunks(items, n):
     return [items[i::n] for i in range(n) if items[i::n]]
 
 
-def _walk(sftps, root, notes):
+def _walk(sftps, root, notes, unlisted=None):
     """{relative path: (size, mtime, mode)} of every regular file under root (symlinks are not followed).
-    `sftps`: one SFTP session or a list of them; the folders of each level are listed in parallel."""
+    `sftps`: one SFTP session or a list of them; the folders of each level are listed in parallel.
+    `unlisted`: a set that receives the folders that couldn't be listed ("" = the root)."""
     sftps = list(sftps) if isinstance(sftps, (list, tuple)) else [sftps]
     files, level = {}, [""]
 
@@ -262,6 +263,8 @@ def _walk(sftps, root, notes):
             for rel_dir, entries in results:
                 if entries is None:
                     notes.append(f"can't list {rel_dir or '/'}")
+                    if unlisted is not None:
+                        unlisted.add(rel_dir)
                     continue
                 for e in entries:
                     rel = f"{rel_dir}/{e.filename}" if rel_dir else e.filename
@@ -680,47 +683,93 @@ def scan(sftp, root, state, extra=()):
     return findings
 
 
+UNSEEN = "\0"   # quick-watch state key prefix: a folder that has never been listed successfully
+CODE_FOLDER = re.compile(r"^((?:.*?/)?wp-content/(plugins|themes)/[^/]+/)")
+
+
+def _under(path, folder):
+    return not folder or path.startswith(folder + "/")
+
+
+def _is_update_file(path, prev, official, bundled):
+    """A clean new script that belongs to an installed premium or custom plugin, or a theme: there is no official
+    release to compare it with, and updates add such files all the time. Never true for upload folders, server
+    config files, a plugin or theme folder that is itself new, or a wordpress.org plugin (its release is known)."""
+    found = CODE_FOLDER.match(path)
+    parts = path.lower().split("/")
+    if not found or CONFIG_FILES.match(parts[-1]) or {"uploads", "upload"} & set(parts[:-1]):
+        return False
+    folder, kind = found.group(1), found.group(2)
+    if not any(p.startswith(folder) for p in prev):
+        return False
+    return kind == "themes" or not any(p.startswith(folder) and p not in bundled for p in official)
+
+
 def quick_check(ssh, prev):
     """The fast watch, run every minute between full scans: list the website folder (no full read) and compare the
     files with `prev` ({path: [size, mtime]} from the last quick check; None = first run, just record).
     Every new or changed file (scripts, JS/HTML, images, archives, any other type) is read and checked against the
     malware patterns: a match is alerted at the pattern's severity (CRITICAL in a code file). A new server-side code
-    file is HIGH even when clean. A changed file with clean content is left alone (a deploy or a plugin update).
+    file is HIGH even when clean, unless it is an update to an installed premium plugin or theme (_is_update_file).
+    The official WordPress / plugin release files are never reported. A changed file with clean content is left alone
+    (a deploy or a plugin update). Files in a folder that can't be listed are remembered, not reported as new later.
     At most MAX_QUICK_READS files are read per check, code files first; the full scan covers the rest.
     Returns (all files now, alert items)."""
     transport, sftp, _ = connect(ssh["host"], ssh.get("port", 22), ssh.get("username", ""), _key_text(ssh), ssh.get("host_key"))
     try:
         root = sftp.normalize(ssh.get("web_root") or ".")
         extra = _extra_connections(ssh)
+        unlisted = set()
         try:
-            files = _walk([sftp] + [e[1] for e in extra], root, [])
+            files = _walk([sftp] + [e[1] for e in extra], root, [], unlisted)
         finally:
             for t, _ in extra:
                 t.close()
         leaf = lambda p: p.rsplit("/", 1)[-1]
         is_code = lambda p: bool(SERVER_CODE.search(leaf(p)) or DISGUISED_EXT.search(leaf(p)))
         state = {p: [v[0], v[1]] for p, v in files.items() if not p.endswith("/")}
+        old = prev or {}
+        for folder in unlisted:
+            kept = {p: v for p, v in old.items() if not p.startswith(UNSEEN) and _under(p, folder)}
+            state.update(kept or {UNSEEN + folder: [0, 0]})
         if prev is None:
             return state, []
-        items = []
-        todo = sorted((p for p, v in state.items() if prev.get(p) != v), key=lambda p: not is_code(p))
+        unseen = [p[len(UNSEEN):] for p in prev if p.startswith(UNSEEN)]
+        items, read = [], []
+        todo = sorted((p for p, v in state.items() if p in files and prev.get(p) != v), key=lambda p: not is_code(p))
         for p in todo[:MAX_QUICK_READS]:
             kind = "New" if p not in prev else "Changed"
             sigs = _sigs(leaf(p))
-            hits = []
+            hits, digest = [], None
             if state[p][0] <= _size_cap(sigs):
                 try:
                     with sftp.open(f"{root}/{p}", "rb") as fh:
-                        hits = _content_hits(sigs, fh.read(_read_limit(sigs)), leaf(p))
+                        data = fh.read(_read_limit(sigs))
+                    hits = _content_hits(sigs, data, leaf(p))
+                    if len(data) == state[p][0]:   # the whole file was read, so it can be compared with the release
+                        digest = hashlib.md5(data).hexdigest()
                 except OSError:
                     pass
             hits = [h for h in hits if h[1] >= S.HIGH or is_code(p)]   # a stray shebang in a text file isn't an alarm
+            # in a folder never listed before, a clean file isn't known to be new: it is that folder's baseline
+            if hits or (kind == "New" and not any(_under(p, d) for d in unseen)):
+                read.append((p, kind, hits, digest))
+        official, bundled = {}, set()
+        if any(hits or is_code(p) for p, _, hits, _ in read):   # only then fetch the release checksums
+            folders = tuple({m.group(1) for p, *_ in read if (m := CODE_FOLDER.match(p))})
+            wanted = {p: v for p, v in files.items() if p.endswith("wp-includes/version.php") or p.startswith(folders)}
+            official, _, bundled = _wordpress_files(sftp, root, wanted, [])
+        for p, kind, hits, digest in read:
+            if digest and digest in official.get(p, ()):   # the untouched release file
+                continue
             if hits:
                 severity = "CRITICAL" if is_code(p) else max(hits, key=lambda h: h[1])[1].name
                 items.append({"severity": severity, "check": "malware", "kind": "New problem",
                               "title": f"{TAG}: {kind} file with malicious code: {p}",
                               "detail": "Matches: " + ", ".join(h[0] for h in hits[:4]) + ". Do not open it; remove it and find how it got there."})
             elif kind == "New" and is_code(p):
+                if _is_update_file(p, prev, official, bundled):
+                    continue
                 items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
                               "title": f"{TAG}: New server-side file: {p}",
                               "detail": "A new script or .htaccess file appeared on the server. If nobody on your team deployed it, treat it as a break-in."})
