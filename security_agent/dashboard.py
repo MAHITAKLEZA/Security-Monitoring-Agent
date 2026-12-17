@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import secrets
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -194,6 +195,20 @@ class FixError(Exception):
 
 
 WATCH_CHECKS = ["exposed_files", "vulnerabilities"]   # outside checks the one-minute watch runs in full
+DOWN_CONFIRM_CHECKS = 3   # an "unreachable" / HTTP 5xx result must repeat on this many watch checks in a row to alert
+REFERENCE_HOSTS = (("1.1.1.1", 443), ("8.8.8.8", 443), ("9.9.9.9", 443))   # well-known servers, to tell a site that is
+                                                                         # down from a monitor that lost its internet
+
+
+def _internet_ok():
+    """True when this server can reach the internet at all (any well-known server answers)."""
+    for host in REFERENCE_HOSTS:
+        try:
+            socket.create_connection(host, timeout=4).close()
+            return True
+        except OSError:
+            continue
+    return False
 
 
 class DashboardServer:
@@ -836,7 +851,7 @@ class DashboardServer:
         except (OSError, ValueError):
             saved = {}
         items, state = [], {"all_files": saved.get("all_files"), "outside": saved.get("outside"),
-                            "live": saved.get("live") or []}   # (older state held code files only)
+                            "live": saved.get("live") or [], "down": saved.get("down") or {}}   # (older state held code files only)
         try:
             if ssh.get("host"):   # a site without SSH access gets the outside watch only
                 state["all_files"], found = ssh_inside.quick_check(ssh, saved.get("all_files"))
@@ -851,13 +866,25 @@ class DashboardServer:
         seen = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:   # the checks the quick outside watch doesn't cover, run for real each minute (state is not changed)
             findings, _, _, _ = self.agent.monitor_checks(target, WATCH_CHECKS)
+            # One failed fetch is often a blip on the way to the site: availability problems alert only once they
+            # have repeated on DOWN_CONFIRM_CHECKS checks in a row (a check that succeeds resets the count)
+            if any(f.check == "availability" for f in findings) and not _internet_ok():
+                # This server has no internet right now: say nothing about the site, and don't count it as down
+                findings = [f for f in findings if f.check != "availability"]
+                log.warning("Watch: no internet from this server; availability of %s not judged", target["slug"])
+                state["down"] = saved.get("down") or {}
+            else:
+                state["down"] = {f.title: (saved.get("down") or {}).get(f.title, 0) + 1
+                                 for f in findings if f.check == "availability"}
+            down = state["down"]
+            findings = [f for f in findings if f.check != "availability" or down.get(f.title, 0) >= DOWN_CONFIRM_CHECKS]
             state["live_checks"] = [{"severity": f.severity.name, "check": f.check, "kind": "New problem",
                                      "title": f"Live watch: {f.title}", "detail": f.detail,
                                      "recommendation": f.recommendation, "seen": seen}
                                     for f in findings if f.severity >= Sev.MEDIUM]   # the current picture, not a list that grows
             items += state["live_checks"]
         except Exception as exc:
-            state["live_checks"] = saved.get("live_checks") or []
+            state["live_checks"], state["down"] = saved.get("live_checks") or [], saved.get("down") or {}
             log.debug("Outside checks for %s failed: %s", target["slug"], exc)
         titles = {i["title"] for i in state["live"]}   # problems and changes found this minute stay in the results
         state["live"] += [{**i, "seen": seen} for i in items if i["title"] not in titles and i not in state["live_checks"]

@@ -311,7 +311,8 @@ def send_urgent_alert(config, target, items):
                      "Attention" if S.parse(item["severity"]) in URGENT else "Warning",
                      "text": " · ".join([f"**{item['severity']}**"] + ([] if item["kind"] in UNLABELED else [item["kind"]])
                                         + [item["check"], _plain_title(item["title"])])})
-        if item.get("detail") and item["kind"] not in UNLABELED:   # problems are only named; details are in the dashboard
+        # problems are only named, details are in the dashboard; except an outage, where the error is the point
+        if item.get("detail") and (item["kind"] not in UNLABELED or item["check"] == "availability"):
             body.append({"type": "TextBlock", "wrap": True, "isSubtle": True, "spacing": "None",
                          "text": item["detail"][:400]})
     if len(fresh) > 10:
