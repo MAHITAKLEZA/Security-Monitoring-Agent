@@ -759,6 +759,7 @@ def quick_check(ssh, prev):
             folders = tuple({m.group(1) for p, *_ in read if (m := CODE_FOLDER.match(p))})
             wanted = {p: v for p, v in files.items() if p.endswith("wp-includes/version.php") or p.startswith(folders)}
             official, _, bundled = _wordpress_files(sftp, root, wanted, [])
+        new_folders = {}   # a plugin or theme folder that appeared as a whole: one alert, not one per file
         for p, kind, hits, digest in read:
             if digest and digest in official.get(p, ()):   # the untouched release file
                 continue
@@ -769,6 +770,11 @@ def quick_check(ssh, prev):
                               "detail": "Matches: " + ", ".join(h[0] for h in hits[:4]) + ". Do not open it; remove it and find how it got there."})
             elif kind == "New" and is_code(p):
                 if _is_update_file(p, prev, official, bundled):
+                    continue
+                found = CODE_FOLDER.match(p)
+                if found and not any(x.startswith(found.group(1)) for x in prev) and not CONFIG_FILES.match(leaf(p)) \
+                        and not {"uploads", "upload"} & set(p.lower().split("/")[:-1]):
+                    new_folders.setdefault(found.group(1), 0)
                     continue
                 items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
                               "title": f"{TAG}: New server-side file: {p}",
@@ -781,6 +787,12 @@ def quick_check(ssh, prev):
                 items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
                               "title": f"{TAG}: New program in an upload or media folder: {p}",
                               "detail": "An executable or script file was added among uploaded files. Delete it if your team didn't upload it."})
+        for folder in new_folders:
+            count = sum(1 for x in state if x.startswith(folder))
+            items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
+                          "title": f"{TAG}: New {'plugin' if '/plugins/' in folder else 'theme'} folder: {folder.rstrip('/')}",
+                          "detail": f"{count} files appeared at once and there is no official release to compare them "
+                                    "with. If you or your host (for example Hostinger) didn't install it, treat it as a break-in."})
         return state, items
     finally:
         transport.close()
