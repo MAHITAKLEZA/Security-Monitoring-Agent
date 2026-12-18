@@ -658,6 +658,15 @@ def scan(sftp, root, state, extra=()):
     if prev is not None:
         # A WordPress or plugin update adds and changes release files: those are not news
         new_code = [p for p in new_paths if SERVER_CODE.search(p.rsplit("/", 1)[-1]) and p not in verified]
+        # A plugin or theme being installed or updated brings many new files: shown, but not an emergency
+        known = lambda p: any(k.startswith(CODE_FOLDER.match(p).group(1)) and k not in bundled for k in official)   # wordpress.org plugin
+        in_addon = [p for p in new_code if _is_addon_file(p) and not known(p)]
+        new_code = [p for p in new_code if p not in set(in_addon)]
+        if in_addon:
+            findings.append(_finding("New plugin or theme files since the last scan", S.MEDIUM,
+                                     [(p, "") for p in in_addon], "New",
+                                     "Expected after installing or updating a plugin or theme. If you didn't install "
+                                     "or update one, check these files."))
         if new_code:
             findings.append(_finding("New server-side code files since the last scan", S.HIGH,
                                      [(p, "") for p in new_code], "New",
@@ -685,6 +694,12 @@ def scan(sftp, root, state, extra=()):
 
 UNSEEN = "\0"   # quick-watch state key prefix: a folder that has never been listed successfully
 CODE_FOLDER = re.compile(r"^((?:.*?/)?wp-content/(plugins|themes)/[^/]+/)")
+
+
+def _is_addon_file(path):
+    """A script inside a plugin or theme folder (not an upload folder, not a server config file)."""
+    parts = path.lower().split("/")
+    return bool(CODE_FOLDER.match(path)) and not CONFIG_FILES.match(parts[-1]) and not {"uploads", "upload"} & set(parts[:-1])
 
 
 def _under(path, folder):
@@ -789,10 +804,10 @@ def quick_check(ssh, prev):
                               "detail": "An executable or script file was added among uploaded files. Delete it if your team didn't upload it."})
         for folder in new_folders:
             count = sum(1 for x in state if x.startswith(folder))
-            items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
+            items.append({"severity": "MEDIUM", "check": "malware", "kind": "New problem",   # in the dashboard, no Teams card
                           "title": f"{TAG}: New {'plugin' if '/plugins/' in folder else 'theme'} folder: {folder.rstrip('/')}",
                           "detail": f"{count} files appeared at once and there is no official release to compare them "
-                                    "with. If you or your host (for example Hostinger) didn't install it, treat it as a break-in."})
+                                    "with. If you or your host (for example Hostinger) didn't install it, check it."})
         return state, items
     finally:
         transport.close()
