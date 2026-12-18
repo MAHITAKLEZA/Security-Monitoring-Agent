@@ -693,6 +693,9 @@ def scan(sftp, root, state, extra=()):
 
 
 UNSEEN = "\0"   # quick-watch state key prefix: a folder that has never been listed successfully
+PENDING = "\1"   # quick-watch state key prefix: a core file waiting to be matched with the release checksums
+CORE_PATH = re.compile(r"^(?:.*?/)?(?:wp-admin|wp-includes)/")
+CORE_PENDING_CHECKS = 5   # watch checks to wait for a WordPress core update to finish before reporting its files
 CODE_FOLDER = re.compile(r"^((?:.*?/)?wp-content/(plugins|themes)/[^/]+/)")
 
 
@@ -775,6 +778,7 @@ def quick_check(ssh, prev):
             wanted = {p: v for p, v in files.items() if p.endswith("wp-includes/version.php") or p.startswith(folders)}
             official, _, bundled = _wordpress_files(sftp, root, wanted, [])
         new_folders = {}   # a plugin or theme folder that appeared as a whole: one alert, not one per file
+        pending = {}       # core files not matching the release yet: a core update is still being copied
         for p, kind, hits, digest in read:
             if digest and digest in official.get(p, ()):   # the untouched release file
                 continue
@@ -785,6 +789,12 @@ def quick_check(ssh, prev):
                               "detail": "Matches: " + ", ".join(h[0] for h in hits[:4]) + ". Do not open it; remove it and find how it got there."})
             elif kind == "New" and is_code(p):
                 if _is_update_file(p, prev, official, bundled):
+                    continue
+                if CORE_PATH.match(p) and (prev.get(PENDING + p) or [0])[0] + 1 < CORE_PENDING_CHECKS:
+                    # WordPress copies the new files first and version.php last: wait for the update to finish, then
+                    # the release checksums match. Left out of the saved list, the file is looked at again next check.
+                    pending[p] = (prev.get(PENDING + p) or [0])[0] + 1
+                    state.pop(p, None)
                     continue
                 found = CODE_FOLDER.match(p)
                 if found and not any(x.startswith(found.group(1)) for x in prev) and not CONFIG_FILES.match(leaf(p)) \
@@ -802,6 +812,8 @@ def quick_check(ssh, prev):
                 items.append({"severity": "HIGH", "check": "malware", "kind": "New problem",
                               "title": f"{TAG}: New program in an upload or media folder: {p}",
                               "detail": "An executable or script file was added among uploaded files. Delete it if your team didn't upload it."})
+        for path, count in pending.items():
+            state[PENDING + path] = [count, 0]
         for folder in new_folders:
             count = sum(1 for x in state if x.startswith(folder))
             items.append({"severity": "MEDIUM", "check": "malware", "kind": "New problem",   # in the dashboard, no Teams card
